@@ -78,6 +78,30 @@ function multiplyCubie(a: Cubie, b: Cubie): Cubie {
   return { cp, co, ep, eo };
 }
 
+function invertCubie(c: Cubie): Cubie {
+  const cp = new Uint8Array(8);
+  const co = new Uint8Array(8);
+  const ep = new Uint8Array(12);
+  const eo = new Uint8Array(12);
+  for (let i = 0; i < 8; i++) {
+    const p = c.cp[i];
+    cp[p] = i;
+    co[p] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    const p = c.ep[i];
+    ep[p] = i;
+    eo[p] = c.eo[i];
+  }
+  return { cp, co, ep, eo };
+}
+
+function cubieEquals(a: Cubie, b: Cubie): boolean {
+  for (let i = 0; i < 8; i++) if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
+  for (let i = 0; i < 12; i++) if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
+  return true;
+}
+
 function isCubieSolved(c: Cubie): boolean {
   for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
   for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
@@ -210,6 +234,114 @@ const NON_G1_MOVES = new Int32Array([3, 5, 6, 8, 12, 14, 15, 17]);
 // Phase-2 moves: U, U2, U', R2, F2, D, D2, D', L2, B2
 const P2_TO_FULL = new Int32Array([0, 1, 2, 4, 7, 9, 10, 11, 13, 16]);
 const P2_FACE = new Int32Array([0, 0, 0, 1, 2, 3, 3, 3, 4, 5]);
+const MOVE_FACE = new Int32Array(18);
+const INV_MOVE = new Int32Array(18);
+for (let m = 0; m < 18; m++) {
+  MOVE_FACE[m] = (m / 3) | 0;
+  INV_MOVE[m] = MOVE_FACE[m] * 3 + (2 - (m % 3));
+}
+
+// 120-degree URF-axis rotation: U->R->F->U, D->L->B->D
+const ROT_FACE = new Int32Array([1, 2, 0, 4, 5, 3]);
+const UNROT_MOVE: Int32Array[] = [
+  new Int32Array(18),
+  new Int32Array(18),
+  new Int32Array(18),
+];
+for (let f = 0; f < 6; f++) {
+  for (let p = 0; p < 3; p++) {
+    const m = f * 3 + p;
+    const rf = ROT_FACE[f] * 3 + p;
+    UNROT_MOVE[0][m] = m;
+    UNROT_MOVE[1][rf] = m; // S2 * M_rf * S1 = M_m
+    UNROT_MOVE[2][m] = rf; // S1 * M_m * S2 = M_rf
+  }
+}
+
+function buildSymmetry(): { s1: Cubie; s2: Cubie } {
+  const rotChar = (ch: string): string => FACES[ROT_FACE[FACES.indexOf(ch)]];
+  const s1 = makeIdentity();
+  for (let i = 0; i < 8; i++) {
+    const mapped = CORNER_COLOR[i].split('').map(rotChar).join('');
+    for (let j = 0; j < 8; j++) {
+      const cc = CORNER_COLOR[j];
+      let found = -1;
+      for (let ori = 0; ori < 3; ori++) {
+        if (mapped[ori] === cc[0] && mapped[(ori + 1) % 3] === cc[1] && mapped[(ori + 2) % 3] === cc[2]) {
+          found = ori;
+          break;
+        }
+      }
+      if (found >= 0) {
+        s1.cp[i] = j;
+        s1.co[i] = found;
+        break;
+      }
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    const ec = EDGE_COLOR[i];
+    const m0 = rotChar(ec[0]);
+    const m1 = rotChar(ec[1]);
+    for (let j = 0; j < 12; j++) {
+      const tc = EDGE_COLOR[j];
+      if (tc[0] === m0 && tc[1] === m1) {
+        s1.ep[i] = j;
+        s1.eo[i] = 0;
+        break;
+      }
+      if (tc[0] === m1 && tc[1] === m0) {
+        s1.ep[i] = j;
+        s1.eo[i] = 1;
+        break;
+      }
+    }
+  }
+  const s2 = multiplyCubie(s1, s1);
+  for (let f = 0; f < 6; f++) {
+    const conj = multiplyCubie(multiplyCubie(s1, BASIC_MOVES[f]), s2);
+    if (!cubieEquals(conj, BASIC_MOVES[ROT_FACE[f]])) {
+      throw new Error('Symmetry check failed');
+    }
+  }
+  return { s1, s2 };
+}
+
+const { s1: S1_CUBIE, s2: S2_CUBIE } = buildSymmetry();
+
+// Precomputed allowed move lists by prevFace (0..5, 6=root)
+const P1_NEXT_MOVES: Int32Array[] = [];
+const P1_LAST_MOVES: Int32Array[] = [];
+const P2_NEXT_MOVES: Int32Array[] = [];
+const P2_ROOT_MOVES: Int32Array[] = [];
+for (let pf = 0; pf <= 6; pf++) {
+  const p1n: number[] = [];
+  for (let m = 0; m < 18; m++) {
+    const f = MOVE_FACE[m];
+    if (f !== pf && (pf === 6 || pf - f !== 3)) p1n.push(m);
+  }
+  P1_NEXT_MOVES.push(new Int32Array(p1n));
+
+  const p1l: number[] = [];
+  for (let i = 0; i < NON_G1_MOVES.length; i++) {
+    const m = NON_G1_MOVES[i];
+    const f = MOVE_FACE[m];
+    if (f !== pf && (pf === 6 || pf - f !== 3)) p1l.push(m);
+  }
+  P1_LAST_MOVES.push(new Int32Array(p1l));
+
+  const p2n: number[] = [];
+  const p2r: number[] = [];
+  for (let m2 = 0; m2 < 10; m2++) {
+    const f = P2_FACE[m2];
+    if (f !== pf) {
+      p2r.push(m2);
+      if (pf === 6 || pf - f !== 3) p2n.push(m2);
+    }
+  }
+  P2_NEXT_MOVES.push(new Int32Array(p2n));
+  P2_ROOT_MOVES.push(new Int32Array(p2r));
+}
 
 // Binomial table C(n, k) for n <= 12, k <= 4
 const C_NK: number[][] = Array.from({ length: 13 }, () => new Array(5).fill(0));
@@ -380,6 +512,7 @@ const N_SLICE_SORTED = 11880;
 const N_CP = 40320;
 const N_UDEP = 40320;
 const N_SP = 24;
+const N_U4 = 70;
 
 const twistMove = new Uint16Array(N_TWIST * 18);
 const flipMove = new Uint16Array(N_FLIP * 18);
@@ -389,8 +522,24 @@ const cpMove = new Uint16Array(N_CP * 18);
 const cpP2Move = new Uint16Array(N_CP * 10);
 const udepMove = new Uint16Array(N_UDEP * 10);
 const spMove = new Uint8Array(N_SP * 10);
+const u4cMove = new Uint8Array(N_U4 * 10);
+const u4eMove = new Uint8Array(N_U4 * 10);
+const cpToU4c = new Uint8Array(N_CP);
+const udepToU4e = new Uint8Array(N_UDEP);
 const pos3Move = new Uint16Array(1728 * 18);
 const pos2Move = new Uint16Array(144 * 18);
+
+function rankU4(arr: Uint8Array): number {
+  let rank = 0;
+  let k = 0;
+  for (let j = 0; j < 8; j++) {
+    if (arr[j] < 4) {
+      k++;
+      rank += C_NK[j][k];
+    }
+  }
+  return rank;
+}
 
 function buildMoveTables(): void {
   const tmp = makeIdentity();
@@ -436,11 +585,12 @@ function buildMoveTables(): void {
     }
   }
 
+  const ncp = new Uint8Array(8);
   for (let cp = 0; cp < N_CP; cp++) {
     setCp(tmp, cp);
+    cpToU4c[cp] = rankU4(tmp.cp);
     for (let m = 0; m < 18; m++) {
       const mv = MOVES[m];
-      const ncp = new Uint8Array(8);
       for (let i = 0; i < 8; i++) ncp[i] = tmp.cp[mv.cp[i]];
       cpMove[cp * 18 + m] = rankPerm(ncp, 8);
     }
@@ -449,13 +599,47 @@ function buildMoveTables(): void {
     }
   }
 
+  const nep = new Uint8Array(8);
   for (let udep = 0; udep < N_UDEP; udep++) {
     setUdep(tmp, udep);
+    udepToU4e[udep] = rankU4(tmp.ep);
     for (let p2m = 0; p2m < 10; p2m++) {
       const mv = MOVES[P2_TO_FULL[p2m]];
-      const nep = new Uint8Array(8);
       for (let i = 0; i < 8; i++) nep[i] = tmp.ep[mv.ep[i]];
       udepMove[udep * 10 + p2m] = rankPerm(nep, 8);
+    }
+  }
+
+  const isU = new Uint8Array(8);
+  for (let u = 0; u < N_U4; u++) {
+    isU.fill(0);
+    let r = u;
+    let k = 4;
+    for (let j = 7; j >= 0 && k > 0; j--) {
+      if (r >= C_NK[j][k]) {
+        r -= C_NK[j][k];
+        isU[j] = 1;
+        k--;
+      }
+    }
+    for (let p2m = 0; p2m < 10; p2m++) {
+      const mv = MOVES[P2_TO_FULL[p2m]];
+      let rc = 0;
+      let kc = 0;
+      let re = 0;
+      let ke = 0;
+      for (let j = 0; j < 8; j++) {
+        if (isU[mv.cp[j]]) {
+          kc++;
+          rc += C_NK[j][kc];
+        }
+        if (isU[mv.ep[j]]) {
+          ke++;
+          re += C_NK[j][ke];
+        }
+      }
+      u4cMove[u * 10 + p2m] = rc;
+      u4eMove[u * 10 + p2m] = re;
     }
   }
 
@@ -479,19 +663,22 @@ function buildMoveTables(): void {
 // --- Pruning tables ---
 const twistSlicePrun = new Uint8Array(N_TWIST * N_SLICE);
 const flipSlicePrun = new Uint8Array(N_FLIP * N_SLICE);
+const twistFlipPrun = new Uint8Array(N_TWIST * N_FLIP);
 const cpSpPrun = new Uint8Array(N_CP * N_SP);
 const udepSpPrun = new Uint8Array(N_UDEP * N_SP);
+const cpU4ePrun = new Uint8Array(N_CP * N_U4);
+const udepU4cPrun = new Uint8Array(N_UDEP * N_U4);
 
 function buildBfs2D(
   table: Uint8Array,
   nB: number,
   moveA: Uint16Array,
-  moveB: Uint16Array,
-  stride: number
+  moveB: Uint16Array | Uint8Array,
+  stride: number,
+  queue: Int32Array
 ): void {
   table.fill(255);
   table[0] = 0;
-  const queue = new Int32Array(table.length);
   let head = 0;
   let tail = 1;
   queue[0] = 0;
@@ -512,24 +699,21 @@ function buildBfs2D(
   }
 }
 
-function buildBfsUdepSp(): void {
-  udepSpPrun.fill(255);
-  udepSpPrun[0] = 0;
-  const queue = new Int32Array(udepSpPrun.length);
+function buildBfsTwistFlip(queue: Int32Array): void {
+  twistFlipPrun.fill(255);
+  twistFlipPrun[0] = 0;
   let head = 0;
   let tail = 1;
   queue[0] = 0;
   while (head < tail) {
     const idx = queue[head++];
-    const dist = udepSpPrun[idx] + 1;
-    const udep = (idx / N_SP) | 0;
-    const sp = idx - udep * N_SP;
-    const baseA = udep * 10;
-    const baseB = sp * 10;
-    for (let m = 0; m < 10; m++) {
-      const nIdx = udepMove[baseA + m] * N_SP + spMove[baseB + m];
-      if (udepSpPrun[nIdx] === 255) {
-        udepSpPrun[nIdx] = dist;
+    const dist = twistFlipPrun[idx] + 1;
+    const baseT = (idx >>> 11) * 18;
+    const baseF = (idx & 2047) * 18;
+    for (let m = 0; m < 18; m++) {
+      const nIdx = (twistMove[baseT + m] << 11) | flipMove[baseF + m];
+      if (twistFlipPrun[nIdx] === 255) {
+        twistFlipPrun[nIdx] = dist;
         queue[tail++] = nIdx;
       }
     }
@@ -538,17 +722,33 @@ function buildBfsUdepSp(): void {
 
 function buildTables(): void {
   buildMoveTables();
-  buildBfs2D(twistSlicePrun, N_SLICE, twistMove, sliceMove, 18);
-  buildBfs2D(flipSlicePrun, N_SLICE, flipMove, sliceMove, 18);
-  buildBfs2D(cpSpPrun, N_SP, cpP2Move, spMove as unknown as Uint16Array, 10);
-  buildBfsUdepSp();
+  const queue = new Int32Array(N_TWIST * N_FLIP);
+  buildBfs2D(twistSlicePrun, N_SLICE, twistMove, sliceMove, 18, queue);
+  buildBfs2D(flipSlicePrun, N_SLICE, flipMove, sliceMove, 18, queue);
+  buildBfsTwistFlip(queue);
+  buildBfs2D(cpSpPrun, N_SP, cpP2Move, spMove, 10, queue);
+  buildBfs2D(udepSpPrun, N_SP, udepMove, spMove, 10, queue);
+  buildBfs2D(cpU4ePrun, N_U4, cpP2Move, u4eMove, 10, queue);
+  buildBfs2D(udepU4cPrun, N_U4, udepMove, u4cMove, 10, queue);
 }
 
-// --- Solver state ---
+// --- Solver state (top-level for V8 speed) ---
 const MAX_DEPTH = 32;
 const path1 = new Int32Array(MAX_DEPTH);
 const path2 = new Int32Array(MAX_DEPTH);
 const epBuf = new Uint8Array(8);
+
+let nodesUsed = 0;
+let roundLimit = 0;
+let p2Limit = 0;
+let bestLen = 99;
+let bestMoves: number[] | null = null;
+let curOrient = 0;
+let curRootCp = 0;
+let curRootSs = 0;
+let curRootU1 = 0;
+let curRootU2 = 0;
+let curRootU3 = 0;
 
 function udepFromPos(urToUl: number, ubToDf: number, dlToDb: number): number {
   const p0 = (urToUl / 144) | 0;
@@ -576,167 +776,286 @@ function search2(
   sp: number,
   rem: number,
   prevFace: number,
-  isRoot: boolean,
-  depth2: number,
-  budget: { nodes: number; limit: number }
+  depth2: number
 ): boolean {
-  if (rem === 0) {
-    return cp === 0 && udep === 0 && sp === 0;
-  }
-  const h = Math.max(cpSpPrun[cp * N_SP + sp], udepSpPrun[udep * N_SP + sp]);
-  if (h > rem) return false;
-  if (budget.nodes >= budget.limit) return false;
-  budget.nodes++;
-
+  const moves = P2_NEXT_MOVES[prevFace];
   const baseCp = cp * 10;
   const baseUd = udep * 10;
   const baseSp = sp * 10;
-  for (let m2 = 0; m2 < 10; m2++) {
-    const face = P2_FACE[m2];
-    if (face === prevFace) continue;
-    if (!isRoot && prevFace - face === 3) continue;
-    path2[depth2] = P2_TO_FULL[m2];
-    if (
-      search2(
-        cpP2Move[baseCp + m2],
-        udepMove[baseUd + m2],
-        spMove[baseSp + m2],
-        rem - 1,
-        face,
-        false,
-        depth2 + 1,
-        budget
-      )
-    ) {
-      return true;
+
+  if (rem === 1) {
+    for (let i = 0; i < moves.length; i++) {
+      const m2 = moves[i];
+      if (cpP2Move[baseCp + m2] === 0 && udepMove[baseUd + m2] === 0 && spMove[baseSp + m2] === 0) {
+        path2[depth2] = P2_TO_FULL[m2];
+        return true;
+      }
     }
-    if (budget.nodes >= budget.limit) return false;
+    return false;
+  }
+
+  nodesUsed++;
+  if (nodesUsed >= roundLimit || nodesUsed >= p2Limit) return false;
+
+  for (let i = 0; i < moves.length; i++) {
+    const m2 = moves[i];
+    const ncp = cpP2Move[baseCp + m2];
+    const nsp = spMove[baseSp + m2];
+    if (cpSpPrun[ncp * N_SP + nsp] >= rem) continue;
+    const nud = udepMove[baseUd + m2];
+    if (
+      udepSpPrun[nud * N_SP + nsp] >= rem ||
+      cpU4ePrun[ncp * N_U4 + udepToU4e[nud]] >= rem ||
+      udepU4cPrun[nud * N_U4 + cpToU4c[ncp]] >= rem
+    ) {
+      continue;
+    }
+    path2[depth2] = P2_TO_FULL[m2];
+    if (search2(ncp, nud, nsp, rem - 1, P2_FACE[m2], depth2 + 1)) return true;
+    if (nodesUsed >= roundLimit || nodesUsed >= p2Limit) return false;
   }
   return false;
 }
 
-function solveCube(root: Cubie, nodeLimit: number): number[] | null {
+function search2Root(
+  cp: number,
+  udep: number,
+  sp: number,
+  d2: number,
+  lastFace1: number
+): boolean {
+  if (d2 === 0) return cp === 0 && udep === 0 && sp === 0;
+  const moves = P2_ROOT_MOVES[lastFace1];
+  const baseCp = cp * 10;
+  const baseUd = udep * 10;
+  const baseSp = sp * 10;
+
+  if (d2 === 1) {
+    for (let i = 0; i < moves.length; i++) {
+      const m2 = moves[i];
+      if (cpP2Move[baseCp + m2] === 0 && udepMove[baseUd + m2] === 0 && spMove[baseSp + m2] === 0) {
+        path2[0] = P2_TO_FULL[m2];
+        return true;
+      }
+    }
+    return false;
+  }
+
+  nodesUsed++;
+  if (nodesUsed >= roundLimit || nodesUsed >= p2Limit) return false;
+
+  for (let i = 0; i < moves.length; i++) {
+    const m2 = moves[i];
+    const ncp = cpP2Move[baseCp + m2];
+    const nsp = spMove[baseSp + m2];
+    if (cpSpPrun[ncp * N_SP + nsp] >= d2) continue;
+    const nud = udepMove[baseUd + m2];
+    if (
+      udepSpPrun[nud * N_SP + nsp] >= d2 ||
+      cpU4ePrun[ncp * N_U4 + udepToU4e[nud]] >= d2 ||
+      udepU4cPrun[nud * N_U4 + cpToU4c[ncp]] >= d2
+    ) {
+      continue;
+    }
+    path2[0] = P2_TO_FULL[m2];
+    if (search2(ncp, nud, nsp, d2 - 1, P2_FACE[m2], 1)) return true;
+    if (nodesUsed >= roundLimit || nodesUsed >= p2Limit) return false;
+  }
+  return false;
+}
+
+function recordSolution(d1: number, d2: number): void {
+  const total = d1 + d2;
+  bestLen = total;
+  const axis = curOrient % 3;
+  const isInv = curOrient >= 3;
+  const unrot = UNROT_MOVE[axis];
+  const sol = new Array<number>(total);
+  if (!isInv) {
+    for (let i = 0; i < d1; i++) sol[i] = unrot[path1[i]];
+    for (let i = 0; i < d2; i++) sol[d1 + i] = unrot[path2[i]];
+  } else {
+    for (let i = 0; i < d2; i++) sol[i] = INV_MOVE[unrot[path2[d2 - 1 - i]]];
+    for (let i = 0; i < d1; i++) sol[d2 + i] = INV_MOVE[unrot[path1[d1 - 1 - i]]];
+  }
+  bestMoves = sol;
+}
+
+function tryPhase2(d1: number): void {
+  let cp = curRootCp;
+  let ss = curRootSs;
+  let u1 = curRootU1;
+  let u2 = curRootU2;
+  let u3 = curRootU3;
+  for (let i = 0; i < d1; i++) {
+    const m = path1[i];
+    cp = cpMove[cp * 18 + m];
+    ss = sliceSortedMove[ss * 18 + m];
+    u1 = pos3Move[u1 * 18 + m];
+    u2 = pos3Move[u2 * 18 + m];
+    u3 = pos2Move[u3 * 18 + m];
+  }
+  const sp = ss;
+  const udep = udepFromPos(u1, u2, u3);
+  const h2 = Math.max(
+    cpSpPrun[cp * N_SP + sp],
+    udepSpPrun[udep * N_SP + sp],
+    cpU4ePrun[cp * N_U4 + udepToU4e[udep]],
+    udepU4cPrun[udep * N_U4 + cpToU4c[cp]]
+  );
+  const maxD2 = Math.min(18, bestLen - 1 - d1);
+  if (h2 > maxD2) return;
+
+  const lastFace1 = d1 > 0 ? MOVE_FACE[path1[d1 - 1]] : 6;
+  const perLeafCap = bestMoves === null ? 600_000 : 60_000;
+  p2Limit = nodesUsed + perLeafCap;
+  for (let d2 = h2; d2 <= maxD2 && d1 + d2 < bestLen; d2++) {
+    if (search2Root(cp, udep, sp, d2, lastFace1)) {
+      recordSolution(d1, d2);
+      return;
+    }
+    if (nodesUsed >= roundLimit || nodesUsed >= p2Limit) return;
+  }
+}
+
+function search1(
+  twist: number,
+  flip: number,
+  slice: number,
+  rem: number,
+  prevFace: number,
+  depth: number
+): void {
+  if (nodesUsed >= roundLimit) return;
+  const baseT = twist * 18;
+  const baseF = flip * 18;
+  const baseS = slice * 18;
+
+  if (rem === 1) {
+    const moves = P1_LAST_MOVES[prevFace];
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (twistMove[baseT + m] === 0 && flipMove[baseF + m] === 0 && sliceMove[baseS + m] === 0) {
+        path1[depth] = m;
+        tryPhase2(depth + 1);
+        if (nodesUsed >= roundLimit || bestLen <= 14) return;
+      }
+    }
+    return;
+  }
+
+  nodesUsed++;
+  if (nodesUsed >= roundLimit) return;
+
+  const moves = P1_NEXT_MOVES[prevFace];
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    const nt = twistMove[baseT + m];
+    const nf = flipMove[baseF + m];
+    if (twistFlipPrun[(nt << 11) | nf] >= rem) continue;
+    const ns = sliceMove[baseS + m];
+    if (twistSlicePrun[nt * N_SLICE + ns] >= rem || flipSlicePrun[nf * N_SLICE + ns] >= rem) continue;
+    if (nt === 0 && nf === 0 && ns === 0) continue;
+    path1[depth] = m;
+    search1(nt, nf, ns, rem - 1, MOVE_FACE[m], depth + 1);
+    if (nodesUsed >= roundLimit || bestLen <= 14) return;
+  }
+}
+
+interface OrientState {
+  twist: number;
+  flip: number;
+  slice: number;
+  ss: number;
+  cp: number;
+  u1: number;
+  u2: number;
+  u3: number;
+  h1: number;
+}
+
+function makeOrientState(c: Cubie): OrientState {
+  const twist = getTwist(c);
+  const flip = getFlip(c);
+  const ss = getSliceSorted(c);
+  const slice = (ss / 24) | 0;
+  const h1 = Math.max(
+    twistSlicePrun[twist * N_SLICE + slice],
+    flipSlicePrun[flip * N_SLICE + slice],
+    twistFlipPrun[(twist << 11) | flip]
+  );
+  return {
+    twist,
+    flip,
+    slice,
+    ss,
+    cp: getCp(c),
+    u1: getPos3(c, 0, 1, 2),
+    u2: getPos3(c, 3, 4, 5),
+    u3: getPos2(c, 6, 7),
+    h1,
+  };
+}
+
+function solveCube(root: Cubie, nodeBudget: number): number[] | null {
   if (isCubieSolved(root)) return [];
 
-  const rootTwist = getTwist(root);
-  const rootFlip = getFlip(root);
-  const rootSliceSorted = getSliceSorted(root);
-  const rootSlice = (rootSliceSorted / 24) | 0;
-  const rootCp = getCp(root);
-  const rootUrToUl = getPos3(root, 0, 1, 2);
-  const rootUbToDf = getPos3(root, 3, 4, 5);
-  const rootDlToDb = getPos2(root, 6, 7);
+  const invRoot = invertCubie(root);
+  const r1 = multiplyCubie(multiplyCubie(S1_CUBIE, root), S2_CUBIE);
+  const r2 = multiplyCubie(multiplyCubie(S2_CUBIE, root), S1_CUBIE);
+  const ir1 = multiplyCubie(multiplyCubie(S1_CUBIE, invRoot), S2_CUBIE);
+  const ir2 = multiplyCubie(multiplyCubie(S2_CUBIE, invRoot), S1_CUBIE);
 
-  let bestLen = 99;
-  let bestMoves: number[] | null = null;
-  const budget = { nodes: 0, limit: nodeLimit };
+  const states: OrientState[] = [
+    makeOrientState(root),
+    makeOrientState(r1),
+    makeOrientState(r2),
+    makeOrientState(invRoot),
+    makeOrientState(ir1),
+    makeOrientState(ir2),
+  ];
 
-  function tryPhase2(d1: number): void {
-    let cp = rootCp;
-    let ss = rootSliceSorted;
-    let u1 = rootUrToUl;
-    let u2 = rootUbToDf;
-    let u3 = rootDlToDb;
-    for (let i = 0; i < d1; i++) {
-      const m = path1[i];
-      const off = m;
-      cp = cpMove[cp * 18 + off];
-      ss = sliceSortedMove[ss * 18 + off];
-      u1 = pos3Move[u1 * 18 + off];
-      u2 = pos3Move[u2 * 18 + off];
-      u3 = pos2Move[u3 * 18 + off];
-    }
-    const sp = ss; // slice is 0 at G1
-    const udep = udepFromPos(u1, u2, u3);
-    const h2 = Math.max(cpSpPrun[cp * N_SP + sp], udepSpPrun[udep * N_SP + sp]);
-    const maxD2 = Math.min(18, bestLen - 1 - d1);
-    if (h2 > maxD2) return;
+  nodesUsed = 0;
+  bestLen = 99;
+  bestMoves = null;
+  const hardLimit = nodeBudget * 5;
 
-    const lastFace1 = d1 > 0 ? ((path1[d1 - 1] / 3) | 0) : -1;
-    for (let d2 = h2; d2 <= maxD2; d2++) {
-      if (search2(cp, udep, sp, d2, lastFace1, true, 0, budget)) {
-        bestLen = d1 + d2;
-        const sol = new Array<number>(bestLen);
-        for (let i = 0; i < d1; i++) sol[i] = path1[i];
-        for (let i = 0; i < d2; i++) sol[d1 + i] = path2[i];
-        bestMoves = sol;
-        return;
-      }
-      if (bestMoves !== null && budget.nodes >= budget.limit) return;
-    }
+  let minH1 = 99;
+  for (let o = 0; o < 6; o++) {
+    if (states[o].h1 < minH1) minH1 = states[o].h1;
   }
 
-  function search1(
-    twist: number,
-    flip: number,
-    slice: number,
-    rem: number,
-    prevFace: number,
-    depth: number,
-    d1Target: number
-  ): void {
-    if (bestMoves !== null && budget.nodes >= budget.limit) return;
-    if (rem === 0) {
-      if (twist === 0 && flip === 0 && slice === 0) {
-        tryPhase2(d1Target);
+  for (let d1 = minH1; d1 < bestLen && d1 <= 12 && bestLen > 14; d1++) {
+    if (bestMoves !== null && nodesUsed >= nodeBudget) break;
+    let remActive = 0;
+    for (let o = 0; o < 6; o++) if (states[o].h1 <= d1) remActive++;
+
+    for (let o = 0; o < 6 && d1 < bestLen && bestLen > 14; o++) {
+      const st = states[o];
+      if (st.h1 > d1) continue;
+      if (bestMoves !== null && nodesUsed >= nodeBudget) break;
+
+      if (nodesUsed < nodeBudget) {
+        const share = Math.max(20_000, ((nodeBudget - nodesUsed) / remActive) | 0);
+        roundLimit = nodesUsed + share;
+      } else {
+        roundLimit = hardLimit;
       }
-      return;
-    }
-    if (twist === 0 && flip === 0 && slice === 0) return;
+      remActive--;
 
-    const h = Math.max(
-      twistSlicePrun[twist * N_SLICE + slice],
-      flipSlicePrun[flip * N_SLICE + slice]
-    );
-    if (h > rem) return;
+      curOrient = o;
+      curRootCp = st.cp;
+      curRootSs = st.ss;
+      curRootU1 = st.u1;
+      curRootU2 = st.u2;
+      curRootU3 = st.u3;
 
-    budget.nodes++;
-    const baseT = twist * 18;
-    const baseF = flip * 18;
-    const baseS = slice * 18;
-
-    if (rem === 1) {
-      for (let i = 0; i < 8; i++) {
-        const m = NON_G1_MOVES[i];
-        const face = (m / 3) | 0;
-        if (face === prevFace || prevFace - face === 3) continue;
-        const nt = twistMove[baseT + m];
-        const nf = flipMove[baseF + m];
-        const ns = sliceMove[baseS + m];
-        if (nt === 0 && nf === 0 && ns === 0) {
-          path1[depth] = m;
-          tryPhase2(d1Target);
-          if (bestMoves !== null && budget.nodes >= budget.limit) return;
-        }
+      if (d1 === 0) {
+        tryPhase2(0);
+      } else {
+        search1(st.twist, st.flip, st.slice, d1, 6, 0);
       }
-      return;
     }
-
-    for (let m = 0; m < 18; m++) {
-      const face = (m / 3) | 0;
-      if (face === prevFace || prevFace - face === 3) continue;
-      path1[depth] = m;
-      search1(
-        twistMove[baseT + m],
-        flipMove[baseF + m],
-        sliceMove[baseS + m],
-        rem - 1,
-        face,
-        depth + 1,
-        d1Target
-      );
-      if (bestMoves !== null && budget.nodes >= budget.limit) return;
-    }
-  }
-
-  const h1Root = Math.max(
-    twistSlicePrun[rootTwist * N_SLICE + rootSlice],
-    flipSlicePrun[rootFlip * N_SLICE + rootSlice]
-  );
-
-  for (let d1 = h1Root; d1 < bestLen && d1 <= 12; d1++) {
-    search1(rootTwist, rootFlip, rootSlice, d1, -1, 0, d1);
-    if (bestMoves !== null && budget.nodes >= budget.limit) break;
   }
 
   return bestMoves;
@@ -754,12 +1073,12 @@ function verifyAndFormat(facelets: string, moves: number[] | null): string | nul
 
 function solveInstance(facelets: string): string {
   const root = fromFacelets(facelets);
-  let moves = solveCube(root, 4_000_000);
+  let moves = solveCube(root, 12_000_000);
   let out = verifyAndFormat(facelets, moves);
   if (out !== null) return out;
 
   // Fallback with much larger deterministic budget if needed
-  moves = solveCube(root, 40_000_000);
+  moves = solveCube(root, 60_000_000);
   out = verifyAndFormat(facelets, moves);
   if (out !== null) return out;
 
